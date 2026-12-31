@@ -1,6 +1,4 @@
-use crate::{
-    error::{Error, Result},
-};
+use crate::error::{Error, Result};
 
 const MAX_KEY_LEN: usize = 4 * 1024;
 const MAX_VALUE_LEN: usize = 1024 * 1024;
@@ -104,7 +102,7 @@ impl Record {
         // extract the crc value and the length so we can verify the checksum
         let crc: u32 = read_u32(buf, CRC_INDEX).ok_or(DecodeError::InvalidRecord)?;
         let length: u32 = read_u32(buf, LENGTH_INDEX).ok_or(DecodeError::InvalidRecord)?;
-        
+
         // calculate the end of the record's location in the buffer
         let value_end: usize = TYPE_INDEX + length as usize;
 
@@ -149,9 +147,10 @@ impl Record {
             .ok_or(DecodeError::BadContents)?
             .to_vec();
 
-
         // if this is a delete record, there should be no value in the record
-        if record_type == RecordType::Delete && length as usize != KEY_INDEX - TYPE_INDEX + key_len as usize {
+        if record_type == RecordType::Delete
+            && length as usize != KEY_INDEX - TYPE_INDEX + key_len as usize
+        {
             return Err(DecodeError::BadContents);
         } else if record_type == RecordType::Delete {
             return Ok(Self {
