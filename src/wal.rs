@@ -1,3 +1,9 @@
+use std::io::Write;
+use std::{
+    fs::{File, OpenOptions},
+    path::Path,
+};
+
 use crate::error::{Error, Result};
 
 const MAX_KEY_LEN: usize = 4 * 1024;
@@ -7,6 +13,8 @@ const LENGTH_INDEX: usize = 4;
 const TYPE_INDEX: usize = 8;
 const KEY_LEN_INDEX: usize = 9;
 const KEY_INDEX: usize = 13;
+const MAGIC: &[u8; 4] = b"AZWL";
+const VERSION: u32 = 1;
 
 #[derive(Debug, PartialEq)]
 /// Internal error type for failures while decoding a record
@@ -34,7 +42,17 @@ struct Record {
     value: Vec<u8>,
 }
 
+#[derive(Debug)]
+/// The interface to write to a single WAL file
+struct WalWriter {
+    // the file to be written to
+    file: File,
+    // indicates that an append or sync failed
+    failed: bool,
+}
+
 impl Record {
+    /// Create a new Put record with the specified key and value
     fn put(key: Vec<u8>, value: Vec<u8>) -> Result<Self> {
         // validate key size
         if key.is_empty() {
@@ -62,6 +80,7 @@ impl Record {
         })
     }
 
+    /// Create a new Delete record with the specified key
     fn delete(key: Vec<u8>) -> Result<Self> {
         // validate key size
         if key.is_empty() {
@@ -83,28 +102,35 @@ impl Record {
         })
     }
 
+    // Converts this Record into a byte vector for writing to disk
     fn encode(&self) -> Vec<u8> {
-        let mut encoding = Vec::new();
+        // create a vec of the appropriate size
+        let mut encoding: Vec<u8> = Vec::with_capacity(TYPE_INDEX + self.length as usize);
+
+        // push zeroes to the front to represent where the CRC will go
+        encoding.extend_from_slice(&[0; 4]);
+
+        // add the fields to the encoding
         encoding.extend_from_slice(&self.length.to_le_bytes());
         encoding.push(self.record_type as u8);
         encoding.extend_from_slice(&self.key_len.to_le_bytes());
         encoding.extend_from_slice(&self.key);
         encoding.extend_from_slice(&self.value);
 
-        let crc = crc32fast::hash(&encoding);
-
-        encoding.splice(0..0, crc.to_le_bytes());
+        // calculate the CRC and insert it into the first four bytes of the encoding
+        let crc = crc32fast::hash(&encoding[LENGTH_INDEX..]);
+        encoding[..LENGTH_INDEX].copy_from_slice(&crc.to_le_bytes());
 
         encoding
     }
 
+    /// Creates a Record from the provided byte array
+    /// Returns an InvalidRecord error when unable to validate the records CRC or the provided record length
+    /// Returns a BadContents when the CRC is validated, but some other portion of the record has invalid data
     fn decode(buf: &[u8]) -> std::result::Result<Self, DecodeError> {
         // extract the crc value and the length so we can verify the checksum
         let crc: u32 = read_u32(buf, CRC_INDEX).ok_or(DecodeError::InvalidRecord)?;
         let length: u32 = read_u32(buf, LENGTH_INDEX).ok_or(DecodeError::InvalidRecord)?;
-
-        // calculate the end of the record's location in the buffer
-        let value_end: usize = TYPE_INDEX + length as usize;
 
         let max_len = MAX_KEY_LEN + MAX_VALUE_LEN + 1 + 4;
 
@@ -112,6 +138,9 @@ impl Record {
         if length < 6 || length as usize > max_len || length as usize > buf.len() - TYPE_INDEX {
             return Err(DecodeError::InvalidRecord);
         }
+
+        // calculate the end of the record's location in the buffer
+        let value_end: usize = TYPE_INDEX + length as usize;
 
         // calculate a checksum of the buffer to verify against the crc
         let checksum: u32 = crc32fast::hash(&buf[LENGTH_INDEX..value_end]);
@@ -130,7 +159,7 @@ impl Record {
         // extract and validate the key length
         let key_len = read_u32(buf, KEY_LEN_INDEX).ok_or(DecodeError::BadContents)?;
 
-        if key_len == 0 || key_len as usize > value_end || key_len as usize > MAX_KEY_LEN {
+        if key_len == 0 || key_len as usize > MAX_KEY_LEN {
             return Err(DecodeError::BadContents);
         }
 
@@ -179,6 +208,64 @@ impl Record {
     }
 }
 
+impl WalWriter {
+    // generate a new WAL writer
+    // dir - the directorty that will contain the WAL file
+    // number - the name of the WAL file to be created (<number>.WAL)
+    fn create(dir: &Path, number: u64) -> Result<Self> {
+        // generate a PathBuf for the file we are writing to
+        let path = dir.join(format!("{number:06}.wal"));
+
+        // Create the write-ahead log file
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+
+        // append the magic and version number to the front of the log
+        file.write_all(MAGIC)?;
+        file.write_all(&u32::to_le_bytes(VERSION))?;
+
+        // sync the file system write
+        file.sync_all()?;
+
+        // sync the write to the directory
+        File::open(dir)?.sync_all()?;
+
+        Ok(Self {
+            file,
+            failed: false,
+        })
+    }
+
+    fn append(&mut self, record: &Record) -> Result<()> {
+        // if this writer has already failed, return a WritesDisabled error
+        if self.failed {
+            return Err(Error::WritesDisabled);
+        }
+
+        // attempt to write the record to the WAL
+        let write_result = self.file.write_all(record.encode().as_slice());
+
+        // if the write failed, set the failed flag and return an IO error
+        if let Err(error) = write_result {
+            self.failed = true;
+            return Err(Error::Io(error));
+        }
+
+        // attempt to sync the write
+        let sync_result = self.file.sync_data();
+        // if the sync fails, mark the failed flag and return the IO error
+        if let Err(error) = sync_result {
+            self.failed = true;
+            return Err(Error::Io(error));
+        }
+
+        Ok(())
+    }
+}
+
+// helper function to convert 4 le bytes into a u32
 fn read_u32(buf: &[u8], index: usize) -> Option<u32> {
     let bytes: [u8; 4] = buf.get(index..index + 4)?.try_into().ok()?;
     Some(u32::from_le_bytes(bytes))
@@ -187,6 +274,16 @@ fn read_u32(buf: &[u8], index: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, File};
+    use std::io::ErrorKind;
+    use tempfile::TempDir;
+
+    // "AZWL", then version 1 as a little-endian u32.
+    const HEADER: [u8; 8] = [b'A', b'Z', b'W', b'L', 1, 0, 0, 0];
+
+    fn put_cat() -> Record {
+        Record::put(b"cat".to_vec(), b"meow".to_vec()).unwrap()
+    }
 
     // The limits from the plan, written out here instead of reusing the
     // constants in wal.rs, so a typo in those constants makes a test fail.
@@ -448,5 +545,143 @@ mod tests {
     fn delete_with_a_value_is_bad_contents() {
         let buf = raw_record(2, 3, b"cat", b"meow");
         assert_eq!(Record::decode(&buf), Err(DecodeError::BadContents));
+    }
+
+    // ---- create ----
+
+    #[test]
+    fn create_writes_only_the_header() {
+        let dir = TempDir::new().unwrap();
+        // `_writer` keeps the writer alive until the end of the test. A plain
+        // `_` would drop it, and close the file, right away.
+        let _writer = WalWriter::create(dir.path(), 1).unwrap();
+
+        let bytes = fs::read(dir.path().join("000001.wal")).unwrap();
+        assert_eq!(bytes, HEADER);
+    }
+
+    #[test]
+    fn create_pads_the_file_number_to_six_digits() {
+        let dir = TempDir::new().unwrap();
+
+        // Six digits is a minimum, so a seven-digit number must not be cut.
+        for (number, name) in [
+            (42, "000042.wal"),
+            (999_999, "999999.wal"),
+            (1_000_000, "1000000.wal"),
+        ] {
+            WalWriter::create(dir.path(), number).unwrap();
+            assert!(dir.path().join(name).is_file(), "{name} is missing");
+        }
+    }
+
+    #[test]
+    fn create_refuses_to_replace_an_existing_file() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = WalWriter::create(dir.path(), 1).unwrap();
+        writer.append(&put_cat()).unwrap();
+
+        let second = WalWriter::create(dir.path(), 1);
+        assert!(matches!(second, Err(Error::Io(e)) if e.kind() == ErrorKind::AlreadyExists));
+
+        // The record in the first file must still be there.
+        let bytes = fs::read(dir.path().join("000001.wal")).unwrap();
+        assert_eq!(bytes, [&HEADER[..], &PUT_CAT_MEOW].concat());
+    }
+
+    #[test]
+    fn create_in_a_missing_directory_is_an_io_error() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("missing");
+
+        let result = WalWriter::create(&missing, 1);
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == ErrorKind::NotFound));
+    }
+
+    // ---- append ----
+
+    #[test]
+    fn append_adds_each_record_to_the_end() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("000001.wal");
+        let mut writer = WalWriter::create(dir.path(), 1).unwrap();
+
+        // The file is read while the writer is still open, so a record that is
+        // waiting in a buffer inside our process makes the test fail.
+        writer.append(&put_cat()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes, [&HEADER[..], &PUT_CAT_MEOW].concat());
+
+        writer
+            .append(&Record::delete(b"cat".to_vec()).unwrap())
+            .unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes, [&HEADER[..], &PUT_CAT_MEOW, &DELETE_CAT].concat());
+    }
+
+    #[test]
+    fn append_writes_the_largest_record_in_full() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = WalWriter::create(dir.path(), 1).unwrap();
+        let record = Record::put(vec![b'k'; KEY_LIMIT], vec![b'v'; VALUE_LIMIT]).unwrap();
+
+        writer.append(&record).unwrap();
+
+        let bytes = fs::read(dir.path().join("000001.wal")).unwrap();
+        // assert! instead of assert_eq!, so that a failure doesn't print a
+        // megabyte of bytes.
+        assert!(bytes[HEADER.len()..] == record.encode());
+    }
+
+    #[test]
+    fn append_after_a_failure_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let mut writer = WalWriter::create(dir.path(), 1).unwrap();
+        writer.failed = true;
+
+        let result = writer.append(&put_cat());
+        assert!(matches!(result, Err(Error::WritesDisabled)));
+
+        // Nothing was written, so only the header is there.
+        let bytes = fs::read(dir.path().join("000001.wal")).unwrap();
+        assert_eq!(bytes, HEADER);
+    }
+
+    #[test]
+    fn a_failed_write_disables_the_writer() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("000001.wal");
+        fs::write(&path, HEADER).unwrap();
+
+        // File::open opens for reading only, so a write to it always fails.
+        let mut writer = WalWriter {
+            file: File::open(&path).unwrap(),
+            failed: false,
+        };
+
+        // The first append reports the real error, later ones WritesDisabled.
+        assert!(matches!(writer.append(&put_cat()), Err(Error::Io(_))));
+        assert!(matches!(
+            writer.append(&put_cat()),
+            Err(Error::WritesDisabled)
+        ));
+    }
+
+    // On Linux, /dev/null accepts every write but can't be synced, so here the
+    // write succeeds and only the sync fails. This also fails if append forgets
+    // to sync at all.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_sync_disables_the_writer() {
+        let mut writer = WalWriter {
+            file: File::options().write(true).open("/dev/null").unwrap(),
+            failed: false,
+        };
+
+        assert!(matches!(writer.append(&put_cat()), Err(Error::Io(_))));
+        assert!(matches!(
+            writer.append(&put_cat()),
+            Err(Error::WritesDisabled)
+        ));
     }
 }
